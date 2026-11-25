@@ -28,7 +28,7 @@ void close_pending(Pending &slot) {
     slot = Pending{};
 }
 } // namespace
-void ae_broker_serve(int channel) {
+void ae_broker_serve(int channel, int dns_uid_fd, int dns_uid_demand_fd) {
     if (pthread_mutex_trylock(&single_netd))
         return;
     // The private netd channel sends a bounded immutable loaded-image snapshot.
@@ -195,8 +195,11 @@ void ae_broker_serve(int channel) {
                             const uint8_t info_prefix[] = {'A', 'E', 'N', '1', 1, 0, AE_INFO, 0};
                             const uint8_t hello_prefix[] = {
                                 'A', 'E', 'N', '1', 1, 0, AE_HELLO, 0};
+                            const uint8_t observation_prefix[] = {
+                                'A', 'E', 'N', '1', 1, 0, AE_DNS_UID_OBSERVATION, 0};
                             if (std::memcmp(slot.header, info_prefix, 8) &&
-                                std::memcmp(slot.header, hello_prefix, 8))
+                                std::memcmp(slot.header, hello_prefix, 8) &&
+                                std::memcmp(slot.header, observation_prefix, 8))
                                 finished = true;
                         }
                     }
@@ -222,6 +225,13 @@ void ae_broker_serve(int channel) {
                                  reply,
                                  AE_WIRE_HEADER_SIZE + information.size(),
                                  MSG_DONTWAIT | MSG_NOSIGNAL);
+                        }
+                        finished = true;
+                    } else if (first.opcode == AE_DNS_UID_OBSERVATION) {
+                        if (ae_authorize_control_owner(slot.fd)) {
+                            const bool available = dns_uid_fd >= 0 && dns_uid_demand_fd >= 0;
+                            if (ae_send_fd(slot.fd, available ? dns_uid_fd : -1) && available)
+                                ae_send_fd(slot.fd, dns_uid_demand_fd);
                         }
                         finished = true;
                     } else if (first.opcode != AE_HELLO || start_hello ||

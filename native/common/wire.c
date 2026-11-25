@@ -14,10 +14,12 @@ static void little_write(uint8_t *bytes, unsigned width, uint64_t value) {
         bytes[i] = (uint8_t)(value >> (8 * i));
 }
 static int header_valid(const struct AeWireHeader *header) {
-    if (!header || header->opcode < AE_HELLO || header->opcode > AE_NETWORK_CHANGED ||
+    if (!header || header->opcode < AE_HELLO ||
+        (header->opcode > AE_NETWORK_CHANGED && header->opcode != AE_DNS_UID_OBSERVATION) ||
         header->body_length > AE_WIRE_MAX_BODY || !header->request_id)
         return 0;
-    if ((header->opcode == AE_INFO || header->opcode == AE_NETWORK_CHANGED) &&
+    if ((header->opcode == AE_INFO || header->opcode == AE_NETWORK_CHANGED ||
+         header->opcode == AE_DNS_UID_OBSERVATION) &&
         (header->body_length || header->instance || header->cycle || header->generation))
         return 0;
     if (header->opcode == AE_INFO_REPLY &&

@@ -2,11 +2,15 @@
 // SPDX-License-Identifier: GPL-3.0
 
 #include "query_lifetime.h"
+#include "dns_uid.h"
+#include "../common/dns_uid_table.h"
 #include "runtime.h"
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
+#include <iterator>
 #include <pthread.h>
 
 namespace {
@@ -17,9 +21,11 @@ Command commands[4]{};
 Create original_create = nullptr;
 Routine allowed_routines[8]{};
 unsigned routine_count = 0;
+Routine resolver_query_routines[8]{};
+unsigned resolver_query_count = 0;
 bool track_command_threads = false;
 std::atomic<bool> ready{false};
-std::atomic<uint32_t> inflight{0}, cursor{0};
+std::atomic<uint32_t> inflight{0}, command_cursor{0}, observation_cursor{0};
 std::atomic<bool> drain_waiting{false};
 void release_reference() {
     // Wake a waiting release exactly once, when the last tracked query ends.
@@ -28,12 +34,18 @@ void release_reference() {
 }
 thread_local unsigned command_depth = 0;
 thread_local uint64_t selected_generation = 0;
+thread_local uint64_t worker_generation = 0;
+thread_local uint32_t selected_uid = AE_DNS_UID_UNKNOWN;
+thread_local uint32_t worker_uid = AE_DNS_UID_UNKNOWN;
 struct Slot {
     std::atomic<bool> busy{false};
     Routine routine = nullptr;
     void *argument = nullptr;
+    uint64_t generation = 0;
+    uint32_t uid = AE_DNS_UID_UNKNOWN;
 };
-Slot slots[2048];
+Slot command_slots[2048];
+Slot observation_slots[128];
 
 int run_command(unsigned index, void *self, void *client, int argc, char **argv) {
     ++command_depth;
@@ -41,6 +53,7 @@ int run_command(unsigned index, void *self, void *client, int argc, char **argv)
     --command_depth;
     if (!command_depth && selected_generation) {
         selected_generation = 0;
+        selected_uid = AE_DNS_UID_UNKNOWN;
         release_reference();
     }
     return result;
@@ -62,34 +75,56 @@ void *tracked_start(void *pointer) {
     auto *slot = static_cast<Slot *>(pointer);
     const Routine routine = slot->routine;
     void *argument = slot->argument;
+    worker_generation = slot->generation;
+    worker_uid = slot->uid;
     void *result = routine(argument); // Includes handler destruction and TCP retries.
+    worker_generation = 0;
+    worker_uid = AE_DNS_UID_UNKNOWN;
     release_reference();
     slot->busy.store(false, std::memory_order_release);
     return result;
 }
 int create_thread(pthread_t *thread, const pthread_attr_t *attrs, Routine routine, void *argument) {
-    bool allowed = track_command_threads;
-    for (unsigned i = 0; i < routine_count; ++i)
-        if (routine == allowed_routines[i])
-            allowed = true;
-    if (!selected_generation || !command_depth || !allowed)
+    const bool command = command_depth && selected_generation;
+    bool allowed = false;
+    if (command) {
+        allowed = track_command_threads;
+        for (unsigned i = 0; i < routine_count; ++i)
+            if (routine == allowed_routines[i])
+                allowed = true;
+    } else if (worker_generation && worker_uid != AE_DNS_UID_UNKNOWN && ae_dns_uid_observing()) {
+        for (unsigned i = 0; i < resolver_query_count; ++i)
+            if (routine == resolver_query_routines[i])
+                allowed = true;
+    }
+    if (!allowed)
         return original_create(thread, attrs, routine, argument);
     Slot *slot = nullptr;
-    const uint32_t start = cursor.fetch_add(1);
-    for (unsigned i = 0; i < 2048; ++i) {
-        auto &candidate = slots[(start + i) % 2048];
+    // Optional UID propagation must leave room for policy-tracked commands.
+    auto *slots = command ? command_slots : observation_slots;
+    const unsigned capacity = command ? std::size(command_slots) : std::size(observation_slots);
+    auto &cursor = command ? command_cursor : observation_cursor;
+    const uint32_t start = cursor.fetch_add(1, std::memory_order_relaxed);
+    for (unsigned i = 0; i < capacity; ++i) {
+        auto &candidate = slots[(start + i) % capacity];
         bool expected = false;
         if (candidate.busy.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
             slot = &candidate;
             break;
         }
     }
-    if (!slot)
-        return EAGAIN; // Original launch failure path releases the pending reference.
+    if (!slot) {
+        if (command)
+            return EAGAIN; // Original launch failure path releases the pending reference.
+        // The handler still waits for its DNS query. Observation is optional.
+        return original_create(thread, attrs, routine, argument);
+    }
     slot->routine = routine;
     slot->argument = argument;
-    if (track_command_threads)
-        inflight.fetch_add(1); // Keep the command reference until it returns.
+    slot->generation = command ? selected_generation : worker_generation;
+    slot->uid = command ? selected_uid : worker_uid;
+    if (!command || track_command_threads)
+        inflight.fetch_add(1); // Keep the parent reference until it returns.
     else
         selected_generation = 0; // Transfer the command's existing reference to the worker.
     const int result = original_create(thread, attrs, tracked_start, slot);
@@ -98,6 +133,16 @@ int create_thread(pthread_t *thread, const pthread_attr_t *attrs, Routine routin
         slot->busy.store(false, std::memory_order_release);
     }
     return result;
+}
+
+bool find_resolver_query_routine(const char *name, void *address, size_t, void *) {
+    // DnsResolver can launch each address-family query via std::async. Select
+    // that resolver-specific trampoline, including its CFI entry, and leave
+    // unrelated threads such as TLS and prefix discovery outside this scope.
+    if (address && std::strstr(name, "__thread_proxy") &&
+        std::strstr(name, "P10res_targetP8ResState"))
+        resolver_query_routines[resolver_query_count++] = reinterpret_cast<Routine>(address);
+    return resolver_query_count < sizeof(resolver_query_routines) / sizeof(Routine);
 }
 } // namespace
 
@@ -116,13 +161,24 @@ void ae_query_wait_drain() {
     if (!inflight.load() && drain_waiting.exchange(false))
         ae_runtime_drained();
 }
-int ae_query_observe(void *, uint64_t generation, uint32_t) {
+int ae_query_observe(void *opaque, uint64_t generation, uint32_t) {
     if (!ae_query_in_command() || !generation)
         return 0;
     if (!selected_generation)
         inflight.fetch_add(1);
     selected_generation = generation;
+    selected_uid = opaque ? *static_cast<const uint32_t *>(opaque) : AE_DNS_UID_UNKNOWN;
     return 1;
+}
+
+bool ae_query_uid(uint64_t generation, uint32_t *uid) {
+    if (worker_generation == generation)
+        *uid = worker_uid;
+    else if (selected_generation == generation)
+        *uid = selected_uid;
+    else
+        return false;
+    return *uid != AE_DNS_UID_UNKNOWN;
 }
 
 bool ae_query_install(const ZygiskNextAPI *api, const char *path, int sdk) {
@@ -214,6 +270,8 @@ bool ae_query_install(const ZygiskNextAPI *api, const char *path, int sdk) {
         if (routine)
             allowed_routines[routine_count++] = reinterpret_cast<Routine>(routine);
     }
+    if (sdk >= 29 && api->forEachSymbols)
+        api->forEachSymbols(symbols, find_resolver_query_routine, nullptr);
     void *base = api->getBaseAddress(symbols);
     if (api->pltHook(base,
                      "pthread_create",

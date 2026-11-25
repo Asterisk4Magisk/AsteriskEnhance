@@ -22,7 +22,8 @@ enum AeOpcode {
     AE_CAPABILITIES = 9,
     AE_INFO = 10,
     AE_INFO_REPLY = 11,
-    AE_NETWORK_CHANGED = 12
+    AE_NETWORK_CHANGED = 12,
+    AE_DNS_UID_OBSERVATION = 14
 };
 struct AeWireHeader {
     uint16_t opcode;

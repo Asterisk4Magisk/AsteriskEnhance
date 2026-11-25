@@ -10,6 +10,65 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+
+bool ae_send_fd_payload(int channel, int fd, const void *data, size_t size, bool nonblocking) {
+    iovec payload{const_cast<void *>(data), size};
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
+    msghdr message{};
+    message.msg_iov = &payload;
+    message.msg_iovlen = 1;
+    if (fd >= 0) {
+        message.msg_control = control;
+        message.msg_controllen = sizeof(control);
+        auto *rights = CMSG_FIRSTHDR(&message);
+        rights->cmsg_level = SOL_SOCKET;
+        rights->cmsg_type = SCM_RIGHTS;
+        rights->cmsg_len = CMSG_LEN(sizeof(int));
+        std::memcpy(CMSG_DATA(rights), &fd, sizeof(fd));
+    }
+    const int flags = MSG_NOSIGNAL | (nonblocking ? MSG_DONTWAIT : 0);
+    return sendmsg(channel, &message, flags) == static_cast<ssize_t>(size);
+}
+
+bool ae_receive_fd_payload(int channel, int *fd, void *data, size_t size) {
+    *fd = -1;
+    iovec payload{data, size};
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
+    msghdr message{};
+    message.msg_iov = &payload;
+    message.msg_iovlen = 1;
+    message.msg_control = control;
+    message.msg_controllen = CMSG_LEN(sizeof(int));
+    const ssize_t count = recvmsg(channel, &message, MSG_CMSG_CLOEXEC);
+    const auto *rights = CMSG_FIRSTHDR(&message);
+    if (rights && rights->cmsg_level == SOL_SOCKET && rights->cmsg_type == SCM_RIGHTS &&
+        rights->cmsg_len == CMSG_LEN(sizeof(int))) {
+        std::memcpy(fd, CMSG_DATA(rights), sizeof(*fd));
+    }
+    if (count == static_cast<ssize_t>(size) && !(message.msg_flags & MSG_CTRUNC))
+        return true;
+    if (*fd >= 0)
+        close(*fd);
+    *fd = -1;
+    return false;
+}
+
+bool ae_send_fd(int channel, int fd) {
+    const uint8_t present = fd >= 0;
+    return ae_send_fd_payload(channel, fd, &present, sizeof(present), true);
+}
+
+bool ae_receive_fd(int channel, int *fd) {
+    uint8_t present = 0;
+    if (!ae_receive_fd_payload(channel, fd, &present, sizeof(present)))
+        return false;
+    if (present == (*fd >= 0))
+        return true;
+    if (*fd >= 0)
+        close(*fd);
+    *fd = -1;
+    return false;
+}
 uint64_t ae_now_ms() {
     timespec now{};
     if (clock_gettime(CLOCK_MONOTONIC, &now))
