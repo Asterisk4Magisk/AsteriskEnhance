@@ -27,11 +27,15 @@
 #include "query_lifetime.h"
 #include "resolver_backend.h"
 #include "runtime.h"
+#include "../broker/io.h"
 #include "../broker/server.h"
 #include "../common/session.h"
 
 namespace {
 constexpr const char *kTag = "AsteriskEnhance";
+constexpr uint64_t kBootstrap = 0x4145535445524900ULL;
+constexpr uint64_t kBootstrapAck = 0x5a5a5a5a5a5a5a5aULL;
+constexpr uint64_t kResolverBridgeTag = 0x41454c4942524152ULL;
 struct NetContext26 {
     uint32_t app_netid, app_mark, dns_netid, dns_mark, uid;
 };
@@ -156,28 +160,12 @@ bool transfer(int fd, void *memory, size_t length, bool sending) {
 
 void load_modern_bridge_fd(int socket_fd) {
     uint64_t tag = 0;
-    iovec payload{&tag, sizeof(tag)};
-    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
-    msghdr message{};
-    message.msg_iov = &payload;
-    message.msg_iovlen = 1;
-    message.msg_control = control;
-    message.msg_controllen = sizeof(control);
-    const ssize_t count = recvmsg(socket_fd, &message, MSG_CMSG_CLOEXEC);
     int library_fd = -1;
-    if (count == sizeof(tag) && tag == 0x41454c4942524152ULL && !(message.msg_flags & MSG_CTRUNC)) {
-        auto *rights = CMSG_FIRSTHDR(&message);
-        if (rights && rights->cmsg_level == SOL_SOCKET && rights->cmsg_type == SCM_RIGHTS &&
-            rights->cmsg_len == CMSG_LEN(sizeof(int)))
-            std::memcpy(&library_fd, CMSG_DATA(rights), sizeof(library_fd));
-    }
-    if (library_fd < 0) {
-        __android_log_print(ANDROID_LOG_ERROR,
-                            kTag,
-                            "modern bridge FD receive failed: bytes=%zd flags=%x errno=%d",
-                            count,
-                            message.msg_flags,
-                            errno);
+    if (!ae_receive_fd_payload(socket_fd, &library_fd, &tag, sizeof(tag)) ||
+        tag != kResolverBridgeTag) {
+        if (library_fd >= 0)
+            close(library_fd);
+        __android_log_print(ANDROID_LOG_ERROR, kTag, "modern bridge FD receive failed");
         return;
     }
     if (modern_bridge) {
@@ -270,10 +258,11 @@ void *background_runtime(void *) {
         timeval timeout{2, 0};
         setsockopt(companion, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
         setsockopt(companion, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-        uint64_t nonce = 0x4145535445524900ULL | static_cast<uint64_t>(platform_api), response = 0;
+        uint64_t nonce = kBootstrap | static_cast<uint64_t>(platform_api);
+        uint64_t response = 0;
         const bool connected = transfer(companion, &nonce, sizeof(nonce), true) &&
                                transfer(companion, &response, sizeof(response), false) &&
-                               response == (nonce ^ 0x5a5a5a5a5a5a5a5aULL);
+                               response == (nonce ^ kBootstrapAck);
         if (connected) {
             // Consume the FD on every handshake. dlopen the bridge just once.
             if (platform_api >= 29)
@@ -454,27 +443,15 @@ void companion_connected(int fd) {
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     uint64_t nonce = 0;
     bool connected = false;
-    if (transfer(fd, &nonce, sizeof(nonce), false) && (nonce & ~0xffULL) == 0x4145535445524900ULL) {
+    if (transfer(fd, &nonce, sizeof(nonce), false) && (nonce & ~0xffULL) == kBootstrap) {
         const unsigned api = static_cast<unsigned>(nonce & 0xff);
-        nonce ^= 0x5a5a5a5a5a5a5a5aULL;
+        nonce ^= kBootstrapAck;
         connected = transfer(fd, &nonce, sizeof(nonce), true);
         if (connected && api >= 29) {
             const int library = open_resolver_bridge();
             if (library >= 0) {
-                uint64_t tag = 0x41454c4942524152ULL;
-                iovec payload{&tag, sizeof(tag)};
-                alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
-                msghdr message{};
-                message.msg_iov = &payload;
-                message.msg_iovlen = 1;
-                message.msg_control = control;
-                message.msg_controllen = sizeof(control);
-                auto *rights = CMSG_FIRSTHDR(&message);
-                rights->cmsg_level = SOL_SOCKET;
-                rights->cmsg_type = SCM_RIGHTS;
-                rights->cmsg_len = CMSG_LEN(sizeof(int));
-                std::memcpy(CMSG_DATA(rights), &library, sizeof(library));
-                connected = sendmsg(fd, &message, MSG_NOSIGNAL) == sizeof(tag);
+                connected = ae_send_fd_payload(
+                    fd, library, &kResolverBridgeTag, sizeof(kResolverBridgeTag));
                 close(library);
             } else {
                 connected = false;

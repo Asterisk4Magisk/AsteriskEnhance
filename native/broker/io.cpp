@@ -10,6 +10,47 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+
+bool ae_send_fd_payload(int channel, int fd, const void *data, size_t size) {
+    iovec payload{const_cast<void *>(data), size};
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
+    msghdr message{};
+    message.msg_iov = &payload;
+    message.msg_iovlen = 1;
+    message.msg_control = control;
+    message.msg_controllen = sizeof(control);
+    auto *rights = CMSG_FIRSTHDR(&message);
+    rights->cmsg_level = SOL_SOCKET;
+    rights->cmsg_type = SCM_RIGHTS;
+    rights->cmsg_len = CMSG_LEN(sizeof(int));
+    std::memcpy(CMSG_DATA(rights), &fd, sizeof(fd));
+    return sendmsg(channel, &message, MSG_NOSIGNAL) == static_cast<ssize_t>(size);
+}
+
+bool ae_receive_fd_payload(int channel, int *fd, void *data, size_t size) {
+    *fd = -1;
+    iovec payload{data, size};
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
+    msghdr message{};
+    message.msg_iov = &payload;
+    message.msg_iovlen = 1;
+    message.msg_control = control;
+    // The kernel can install at most one descriptor in this buffer.
+    message.msg_controllen = CMSG_LEN(sizeof(int));
+    const ssize_t count = recvmsg(channel, &message, MSG_CMSG_CLOEXEC);
+    const auto *rights = CMSG_FIRSTHDR(&message);
+    if (count >= 0 && rights && rights->cmsg_level == SOL_SOCKET &&
+        rights->cmsg_type == SCM_RIGHTS && rights->cmsg_len == CMSG_LEN(sizeof(int))) {
+        std::memcpy(fd, CMSG_DATA(rights), sizeof(*fd));
+    }
+    if (count == static_cast<ssize_t>(size) && !(message.msg_flags & MSG_CTRUNC) && *fd >= 0)
+        return true;
+    if (*fd >= 0)
+        close(*fd);
+    *fd = -1;
+    return false;
+}
+
 uint64_t ae_now_ms() {
     timespec now{};
     if (clock_gettime(CLOCK_MONOTONIC, &now))

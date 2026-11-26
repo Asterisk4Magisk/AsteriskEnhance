@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdio>
+#include <iterator>
 #include <pthread.h>
 
 namespace {
@@ -68,16 +69,19 @@ void *tracked_start(void *pointer) {
     return result;
 }
 int create_thread(pthread_t *thread, const pthread_attr_t *attrs, Routine routine, void *argument) {
-    bool allowed = track_command_threads;
-    for (unsigned i = 0; i < routine_count; ++i)
-        if (routine == allowed_routines[i])
-            allowed = true;
-    if (!selected_generation || !command_depth || !allowed)
+    if (!selected_generation || !command_depth)
         return original_create(thread, attrs, routine, argument);
+    if (!track_command_threads) {
+        unsigned i = 0;
+        while (i < routine_count && routine != allowed_routines[i])
+            ++i;
+        if (i == routine_count)
+            return original_create(thread, attrs, routine, argument);
+    }
     Slot *slot = nullptr;
-    const uint32_t start = cursor.fetch_add(1);
-    for (unsigned i = 0; i < 2048; ++i) {
-        auto &candidate = slots[(start + i) % 2048];
+    const uint32_t start = cursor.fetch_add(1, std::memory_order_relaxed);
+    for (size_t i = 0; i < std::size(slots); ++i) {
+        auto &candidate = slots[(start + i) % std::size(slots)];
         bool expected = false;
         if (candidate.busy.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
             slot = &candidate;

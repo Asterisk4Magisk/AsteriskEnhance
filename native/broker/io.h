@@ -4,6 +4,9 @@
 #pragma once
 #include "../common/wire.h"
 #include <vector>
+
+bool ae_send_fd_payload(int channel, int fd, const void *data, size_t size);
+bool ae_receive_fd_payload(int channel, int *fd, void *data, size_t size);
 uint64_t ae_now_ms();
 bool ae_io(int fd, void *bytes, size_t length, bool sending, uint64_t deadline);
 bool ae_read_frame(int fd, AeWireHeader *, std::vector<uint8_t> *, uint64_t deadline);
