@@ -63,6 +63,7 @@ def build_libraries(args, abi, environment):
     toolchain = ndk_toolchain(args.ndk)
     compiler = build_tool(toolchain, "clang++")
     c_compiler = build_tool(toolchain, "clang")
+    strip = build_tool(toolchain, "llvm-strip")
     aidl_compiler = build_tool(args.sdk / "build-tools/37.0.0", "aidl")
     output = args.work_directory / "release" / abi
     output.mkdir(parents=True, exist_ok=True)
@@ -234,6 +235,11 @@ def build_libraries(args, abi, environment):
             "-o",
             str(bridge),
         ],
+        env=environment,
+        check=True,
+    )
+    subprocess.run(
+        [str(strip), "--strip-debug", str(library), str(bridge)],
         env=environment,
         check=True,
     )

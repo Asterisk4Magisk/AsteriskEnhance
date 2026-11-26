@@ -50,63 +50,9 @@ echoes the exact request identity.
 | 10 | INFO | request | zero, nonzero request ID | none |
 | 11 | INFO_REPLY | response | zero | ≤ 512 bytes of text |
 | 12 | NETWORK_CHANGED | event | zero, request ID 1 | none |
-| 14 | DNS_UID_OBSERVATION | one-shot request | zero, request ID 1 | none |
 
-Control sessions begin with HELLO. INFO and DNS_UID_OBSERVATION each use a
-separate connection. Opcode 13 is reserved. ACTIVATE and CHECK carry an exact eight-byte absolute
+Clients send HELLO first. ACTIVATE and CHECK carry an exact eight-byte absolute
 `CLOCK_MONOTONIC` expiry.
-
-## DNS event UID
-
-`DNS_UID_OBSERVATION` is a separate one-shot connection for the current
-supervisor. The broker checks the same control-owner credentials as HELLO.
-It returns an unavailable marker, or two `SCM_RIGHTS` records in order: the
-read-only UID table and a writable, size-sealed memfd containing one
-native-endian atomic `uint32` demand word. The supervisor passes their
-descriptor numbers to the standalone Mihomo, Meow, or sing-box child in
-`ASTERISK_DNS_OBSERVATION_FDS` as `table:demand`. The protocol remains
-compatible with older peers for routing and cache isolation.
-
-The word is zero until the first authenticated DNS event subscription and
-returns to zero on the last unsubscribe. The supervisor clears the word
-before passing the descriptors to a new core. Policy sessions do not change
-the current core's subscription demand.
-Only a live policy generation with nonzero demand enables DNS UID publication.
-With zero demand, the send hooks skip socket address lookup, hashing and table
-writes. A resolver with only one supported send hook can export UIDs for that
-transport. Android 8 and 9 use libc's resolver send calls. Android 10 and later
-use the loaded resolver library. Where the resolver dispatches asynchronous
-address queries, the originating UID follows the query worker while observation
-is enabled and an optional observation slot is available. These slots are
-separate from the mandatory DNS command tracking pool. The shared descriptors
-carry a module-specific SELinux type so netd can initialize and map them in enforcing mode.
-
-The table contains native-endian, atomically accessed 32-bit words. The header
-is magic `0x32444955` and an active epoch, followed by 2048 six-word slots.
-Readers also accept the legacy magic `0x31444955` with its original hash.
-Each slot has a publication sequence, epoch, monotonic timestamp in
-milliseconds, low and high halves of the key, and full Android UID.
-`UINT32_MAX` represents conflicting observations. An odd sequence is a write
-in progress. Readers require the same even sequence and active epoch before
-and after reading the slot. Timestamp age uses wrapping arithmetic and has a
-5-second limit. A zero epoch marks an inactive table.
-
-For selected resolver requests, the module records the originating App UID
-before sending the DNS message. The 64-bit FNV-1a key hashes the IP protocol,
-original source and destination endpoints, then the DNS message bytes.
-The new hash omits the two-byte transaction ID for UDP so it survives the
-BPF2SOCKS DNS relay's ID rewrite. TCP omits only the framing length prefix.
-The legacy hash includes the UDP transaction ID. An endpoint contributes a family byte (4 or
-6), the address bytes, and the port in network byte order. IPv4-mapped IPv6
-addresses use IPv4 encoding. The low 11 bits of the key select the slot.
-This keeps the module and the three DNS event consumers on one wire contract.
-
-Each core checks the table only while collecting a DNS event. A matching
-observation takes precedence over the socket owner. A conflicting observation
-omits the event UID. A table miss leaves the existing socket-owner path
-available for direct queries. A full or contended table can lose attribution
-without delaying DNS. Policy withdrawal and channel closure invalidate the
-table. System resolver cache hits answered in netd do not reach the core.
 
 ## Capabilities
 

@@ -3,13 +3,3 @@
 
 # Zygisk Next inline hooks allocate executable trampolines in netd.
 allow netd netd process execmem
-
-# Relabel the two anonymous resolver observation files before sizing or mapping.
-type asterisk_enhance_dns_memfd file_type
-allow netd { tmpfs netd_tmpfs } file relabelfrom
-allow asterisk_enhance_dns_memfd tmpfs filesystem associate
-allow netd asterisk_enhance_dns_memfd file { relabelto getattr setattr open read write map }
-
-# Android 17 can label new memfds as netd in the memfd_file class.
-allow netd netd memfd_file relabelfrom
-allow netd asterisk_enhance_dns_memfd memfd_file { relabelto getattr setattr open read write map }

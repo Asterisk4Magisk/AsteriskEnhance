@@ -1,6 +1,6 @@
 id=zygisk-next-asterisk-enhance
 name=Asterisk Enhance
-version=v1.0.9
-versionCode=10
+version=v1.0.10
+versionCode=11
 author=Asterisk4Magisk
 description=System DNS Enhancement for Asterisk Apps. Requires Zygisk Next.

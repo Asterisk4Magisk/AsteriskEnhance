@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-3.0
 
 #include "runtime.h"
-#include "dns_uid.h"
 #include "resolver_backend.h"
 #include "../common/session.h"
 #include "../common/store.h"
@@ -163,7 +162,6 @@ void ae_runtime_serve(int channel) {
         if (disconnect) {
             AeRuntimeGuard guard;
             if (current == connection) {
-                ae_dns_uid_activate(0);
                 ae_session_close(session);
                 current = 0;
             }
@@ -180,7 +178,6 @@ void ae_runtime_serve(int channel) {
             if (ae_now_ms() >= deadline)
                 break;
             if (current != connection) {
-                ae_dns_uid_activate(0);
                 ae_session_open(session, connection);
                 current = connection;
             }
@@ -192,23 +189,11 @@ void ae_runtime_serve(int channel) {
                                              deadline,
                                              response,
                                              sizeof(response));
-            if (header.opcode >= AE_PREPARE && header.opcode <= AE_RELEASE) {
-                if (length < AE_WIRE_HEADER_SIZE + AE_RESULT_SIZE ||
-                    ae_actor_phase(actor) != AE_STATE_ACTIVE) {
-                    ae_dns_uid_activate(0);
-                } else if (header.opcode == AE_ACTIVATE) {
-                    AeWireHeader reply{};
-                    if (ae_wire_decode(response, AE_WIRE_HEADER_SIZE, &reply) &&
-                        reply.opcode == AE_ACK)
-                        ae_dns_uid_activate(header.generation);
-                }
-            }
         }
         if (!length || !ae_io(channel, response, length, true, deadline))
             break;
     }
     AeRuntimeGuard guard;
-    ae_dns_uid_activate(0);
     ae_session_close(session);
     ae_actor_reap(actor);
 }

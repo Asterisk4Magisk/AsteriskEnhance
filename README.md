@@ -117,14 +117,10 @@ retry; recovery is independent of the applications and their VPN lifecycle.
 ## SELinux policy
 
 The module installs `sepolicy.rule` in standalone packages and application
-APKs. The module checks `netd`'s `self:process execmem` access before installing
-Zygisk Next inline hooks and leaves enhancement unavailable if the check fails.
-For DNS event attribution, the resolver relabels two anonymous memfds to
-`asterisk_enhance_dns_memfd` before sizing or mapping them. Write access is
-scoped to that file type. The policy covers both legacy tmpfs files and the
-dedicated `memfd_file` class on Android 17 kernels with `memfd_class` enabled.
-If the observation buffers cannot be set up, DNS routing and cache isolation
-remain available.
+APKs. It grants `netd` only the additional `self:process execmem` permission
+required by Zygisk Next inline hooks. Before installing hooks the module checks
+executable memory access and leaves enhancement unavailable if this check
+fails, rather than risking a netd crash.
 
 The companion runs in the ROOT manager's domain. Zygisk Next supplies its
 private transport, and the companion passes the resolver bridge to netd as a
@@ -176,7 +172,8 @@ python tools/build.py --sdk "<SDK_DIR>" --ndk "<NDK_DIR>"
 - `--work-directory` selects the intermediate directory; `--output-directory`
   exports each ABI's native libraries and runtime identity.
 - Application builds use `--skip-package` to build and export payloads without
-  creating a separate module ZIP.
+  creating a separate module ZIP. Both outputs omit debug sections from the
+  native libraries.
 
 ### Application integration
 
